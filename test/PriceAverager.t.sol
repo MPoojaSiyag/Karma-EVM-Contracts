@@ -392,6 +392,79 @@ contract PriceAveragerTest is Test {
         assertEq(wrapper.getPrice(), 3e18);
     }
 
+    function test_resetDiscardsPriorEligibilityOnResubmit() public {
+        uint64 t0 = 1_000;
+        vm.warp(t0);
+        uint256 tau = 2;
+
+        // Account A submits (price=1, weight=1); decayed numerator truncates to 0 at t0 + 1.
+        wrapper.update(1, 1, tau);
+
+        vm.warp(t0 + 1);
+        // Account B resets aggregate state when A's decayed weightedPrice rounds to 0.
+        wrapper.update(WAD, 1, tau);
+        // A resubmits WAD in the same block; discarded submission at t0 must not be subtracted.
+        wrapper.removeContribution(1, 1, t0, tau);
+        wrapper.update(WAD, 1, tau);
+
+        (uint256 weightedPrice, uint256 totalWeight,) = wrapper.getState();
+        assertEq(weightedPrice, 2 * WAD);
+        assertEq(totalWeight, 2 * WAD);
+        assertEq(wrapper.getPrice(), WAD);
+
+        // Contributions submitted at/after resetTime (t0 + 1) remain removable sequentially.
+        vm.warp(t0 + 2);
+        wrapper.removeContribution(WAD, 1, t0 + 1, tau);
+        wrapper.update(WAD, 1, tau);
+        wrapper.removeContribution(WAD, 1, t0 + 1, tau);
+        wrapper.update(WAD, 1, tau);
+
+        (uint256 afterWeightedPrice, uint256 afterTotalWeight,) = wrapper.getState();
+        assertEq(afterWeightedPrice, 2 * WAD);
+        assertEq(afterTotalWeight, 2 * WAD);
+        assertEq(wrapper.getPrice(), WAD);
+    }
+
+    function test_delayedOneWeiUpdateClampsTotalWeight() public {
+        uint64 t0 = 1_000;
+        vm.warp(t0);
+        uint256 tau = 2;
+
+        wrapper.update(1, 2, tau);
+
+        vm.warp(t0 + 1);
+        wrapper.update(1, 1, tau);
+
+        assertTrue(wrapper.hasPrice());
+        assertEq(wrapper.getPrice(), 1);
+    }
+
+    function testFuzz_delayedUpdateImpliesPositivePrice(
+        uint256 p1,
+        uint256 w1,
+        uint256 p2,
+        uint256 w2,
+        uint256 dt,
+        uint256 tau
+    ) public {
+        p1 = bound(p1, 1, 1e30);
+        w1 = bound(w1, 1, 1e24);
+        p2 = bound(p2, 1, 1e30);
+        w2 = bound(w2, 1, 1e24);
+        dt = bound(dt, 0, 30 days);
+        tau = bound(tau, 1, TAU);
+
+        uint64 t0 = 1_000;
+        vm.warp(t0);
+        wrapper.update(p1, w1, tau);
+
+        vm.warp(t0 + dt);
+        wrapper.update(p2, w2, tau);
+
+        assertTrue(wrapper.hasPrice());
+        assertGt(wrapper.getPrice(), 0);
+    }
+
     function testFuzz_hasPriceImpliesPositivePrice(
         uint256 p1,
         uint256 w1,

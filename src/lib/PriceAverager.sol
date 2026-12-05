@@ -24,6 +24,8 @@ library PriceAverager {
         uint256 totalWeight;
         // Timestamp of the last update (0 = no submissions yet)
         uint64 lastUpdateTime;
+        // Timestamp of the latest aggregate reset; prior contributions are no longer in the accumulators
+        uint64 resetTime;
     }
 
     // Update the averager with a new (price, weight) contribution.
@@ -56,15 +58,18 @@ library PriceAverager {
         uint256 decay = _decayFactor(dt, tau);
         uint256 decayedPrice = _mulDiv(self.weightedPrice, decay, WAD);
         uint256 decayedWeight = _mulDiv(curWeight, decay, WAD);
+        uint64 nowTs = uint64(block.timestamp);
         if (decayedWeight == 0 || decayedPrice == 0) {
-            // Reset empty or truncated history so stale state never skews the new contribution.
+            // Reset empty or truncated history and block later removals of discarded contributions.
             self.weightedPrice = contrib;
             self.totalWeight = scaledWeight;
+            self.resetTime = nowTs;
         } else {
-            self.weightedPrice = decayedPrice + contrib;
-            self.totalWeight = decayedWeight + scaledWeight;
+            uint256 newWeightedPrice = decayedPrice + contrib;
+            self.weightedPrice = newWeightedPrice;
+            self.totalWeight = _clampWeight(newWeightedPrice, decayedWeight + scaledWeight);
         }
-        self.lastUpdateTime = uint64(block.timestamp);
+        self.lastUpdateTime = nowTs;
     }
 
     // Remove a prior contribution (used when the same account resubmits).
@@ -81,8 +86,10 @@ library PriceAverager {
         if (prevPrice == 0 || prevWeight == 0 || prevTimestamp == 0) return;
 
         uint64 lastUpdate = self.lastUpdateTime;
+        if (lastUpdate == 0 || prevTimestamp < self.resetTime) return;
+
         uint256 curWeight = self.totalWeight;
-        if (lastUpdate == 0 || curWeight == 0) return;
+        if (curWeight == 0) return;
 
         uint256 curWeightedPrice = self.weightedPrice;
         uint256 elapsed = block.timestamp - uint256(lastUpdate);
@@ -150,6 +157,7 @@ library PriceAverager {
         self.weightedPrice = 0;
         self.totalWeight = 0;
         self.lastUpdateTime = 0;
+        self.resetTime = uint64(block.timestamp);
     }
 
     function _clampWeight(uint256 weightedPrice, uint256 weight) private pure returns (uint256) {

@@ -20,7 +20,7 @@ library PriceAverager {
     struct State {
         // Decayed accumulator of (price * weight) contributions (full precision avoids sub-WAD truncation)
         uint256 weightedPrice;
-        // Decayed accumulator of weight contributions
+        // Decayed accumulator of WAD-scaled weight contributions
         uint256 totalWeight;
         // Timestamp of the last update (0 = no submissions yet)
         uint64 lastUpdateTime;
@@ -34,12 +34,13 @@ library PriceAverager {
         if (price == 0 || weight < 1) return;
 
         uint256 contrib = price * weight;
+        uint256 scaledWeight = weight * WAD;
         uint64 lastUpdate = self.lastUpdateTime;
         uint256 curWeight = self.totalWeight;
 
         if (lastUpdate == 0 || curWeight == 0) {
             self.weightedPrice = contrib;
-            self.totalWeight = weight;
+            self.totalWeight = scaledWeight;
             self.lastUpdateTime = uint64(block.timestamp);
             return;
         }
@@ -48,17 +49,20 @@ library PriceAverager {
         if (dt == 0) {
             // Skip expWad and redundant lastUpdateTime SSTORE on same-block updates or right after removal.
             self.weightedPrice += contrib;
-            self.totalWeight = curWeight + weight;
+            self.totalWeight = curWeight + scaledWeight;
             return;
         }
 
         uint256 decay = _decayFactor(dt, tau);
-        if (decay == 0) {
+        uint256 decayedPrice = _mulDiv(self.weightedPrice, decay, WAD);
+        uint256 decayedWeight = _mulDiv(curWeight, decay, WAD);
+        if (decayedWeight == 0 || decayedPrice == 0) {
+            // Reset empty or truncated history so stale state never skews the new contribution.
             self.weightedPrice = contrib;
-            self.totalWeight = weight;
+            self.totalWeight = scaledWeight;
         } else {
-            self.weightedPrice = _mulWad(self.weightedPrice, decay) + contrib;
-            self.totalWeight = _mulWad(curWeight, decay) + weight;
+            self.weightedPrice = decayedPrice + contrib;
+            self.totalWeight = decayedWeight + scaledWeight;
         }
         self.lastUpdateTime = uint64(block.timestamp);
     }
@@ -84,35 +88,33 @@ library PriceAverager {
         uint256 elapsed = block.timestamp - uint256(lastUpdate);
         if (elapsed > 0) {
             uint256 factor = _decayFactor(elapsed, tau);
-            if (factor == 0) {
+            curWeightedPrice = _mulDiv(curWeightedPrice, factor, WAD);
+            curWeight = _mulDiv(curWeight, factor, WAD);
+            if (curWeight == 0 || curWeightedPrice == 0) {
                 _reset(self);
                 return;
             }
-            curWeightedPrice = _mulWad(curWeightedPrice, factor);
-            curWeight = _mulWad(curWeight, factor);
-            self.lastUpdateTime = uint64(block.timestamp);
         }
 
+        uint256 scaledPrevWeight = prevWeight * WAD;
         uint256 dt = block.timestamp - uint256(prevTimestamp);
         uint256 decayedPrice;
         uint256 decayedWeight;
         if (dt == 0) {
             decayedPrice = prevPrice * prevWeight;
-            decayedWeight = prevWeight;
+            decayedWeight = scaledPrevWeight;
         } else {
             uint256 decay = _decayFactor(dt, tau);
             if (decay == 0) {
-                if (curWeight == 0 || curWeightedPrice == 0) {
-                    _reset(self);
-                } else if (elapsed > 0) {
-                    if (curWeightedPrice < curWeight) curWeight = curWeightedPrice;
+                if (elapsed > 0) {
                     self.weightedPrice = curWeightedPrice;
-                    self.totalWeight = curWeight;
+                    self.totalWeight = _clampWeight(curWeightedPrice, curWeight);
+                    self.lastUpdateTime = uint64(block.timestamp);
                 }
                 return;
             }
-            decayedPrice = _mulWad(prevPrice * prevWeight, decay);
-            decayedWeight = _mulWad(prevWeight, decay);
+            decayedPrice = _mulDiv(prevPrice * prevWeight, decay, WAD);
+            decayedWeight = _mulDiv(scaledPrevWeight, decay, WAD);
         }
 
         // Clear all fields together if rounding exhausts either accumulator so hasPrice() implies getPrice() > 0.
@@ -123,11 +125,11 @@ library PriceAverager {
 
         uint256 newWeight = curWeight - decayedWeight;
         uint256 newWeightedPrice = curWeightedPrice - decayedPrice;
-        // Multi-term floor rounding on decay can leave totalWeight 1 wei above weightedPrice when a 1-wei price remains.
-        if (newWeightedPrice < newWeight) newWeight = newWeightedPrice;
-
-        self.totalWeight = newWeight;
+        self.totalWeight = _clampWeight(newWeightedPrice, newWeight);
         self.weightedPrice = newWeightedPrice;
+        if (elapsed > 0) {
+            self.lastUpdateTime = uint64(block.timestamp);
+        }
     }
 
     // Current weighted average price. Returns 0 when no submissions exist
@@ -136,7 +138,7 @@ library PriceAverager {
         uint256 totalWeight = self.totalWeight;
         if (self.lastUpdateTime == 0 || totalWeight == 0) return 0;
         // Decay cancels in numerator/denominator ratio - no read-time decay needed.
-        price = self.weightedPrice / totalWeight;
+        price = _mulDiv(self.weightedPrice, WAD, totalWeight);
     }
 
     // True once at least one submission has been recorded.
@@ -150,15 +152,28 @@ library PriceAverager {
         self.lastUpdateTime = 0;
     }
 
-    function _mulWad(uint256 x, uint256 y) private pure returns (uint256) {
-        if (y == 0) return 0;
+    function _clampWeight(uint256 weightedPrice, uint256 weight) private pure returns (uint256) {
+        if (weightedPrice <= type(uint256).max / WAD) {
+            // Safe: guarded above so weightedPrice * WAD cannot overflow.
+            uint256 maxWeight;
+            unchecked {
+                maxWeight = weightedPrice * WAD;
+            }
+            // Multi-term floor rounding on decay can leave totalWeight above scaled weightedPrice at 1-wei prices.
+            if (weight > maxWeight) return maxWeight;
+        }
+        return weight;
+    }
+
+    function _mulDiv(uint256 x, uint256 y, uint256 d) private pure returns (uint256) {
+        if (x == 0 || y == 0) return 0;
         // Safe: x * y <= type(uint256).max is verified before multiplying on the fast path.
         unchecked {
             if (x <= type(uint256).max / y) {
-                return (x * y) / WAD;
+                return (x * y) / d;
             }
         }
-        return Math.mulDiv(x, y, WAD);
+        return Math.mulDiv(x, y, d);
     }
 
     // exp(-dt / tau) in WAD. Returns WAD when dt == 0.

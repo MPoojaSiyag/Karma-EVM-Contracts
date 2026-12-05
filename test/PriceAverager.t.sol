@@ -216,7 +216,7 @@ contract PriceAveragerTest is Test {
         wrapper.update(1e15, 500, TAU);
 
         (uint256 weightedPrice, uint256 totalWeight,) = wrapper.getState();
-        assertEq(totalWeight, 500);
+        assertEq(totalWeight, 500 * WAD);
         assertEq(weightedPrice, 5e17);
         assertTrue(wrapper.hasPrice());
         assertEq(wrapper.getPrice(), 1e15);
@@ -242,8 +242,8 @@ contract PriceAveragerTest is Test {
         assertGt(totalWeight, 0);
         assertGt(weightedPrice, 0);
         assertTrue(wrapper.hasPrice());
-        // Integer decay truncation on weight=500 is bounded by 1/485 (~0.2%), well within 1%.
-        assertApproxEqRel(wrapper.getPrice(), 1e15, 1e16);
+        // Total weight scales by WAD (exact); weightedPrice loses at most 1 wei truncating 0.5e18 * factor / WAD.
+        assertApproxEqAbs(wrapper.getPrice(), 1e15, 1);
     }
 
     function test_fullRemovalResetsLastUpdateTime() public {
@@ -322,6 +322,74 @@ contract PriceAveragerTest is Test {
 
         assertTrue(wrapper.hasPrice());
         assertEq(wrapper.getPrice(), 1);
+    }
+
+    function test_oneWeiWeightAfterDecayPreservesExactPrice() public {
+        // Explicit constant avoids solc --via-ir rematerializing block.timestamp after vm.warp.
+        uint64 t0 = 1_000;
+        vm.warp(t0);
+        // tau = 2 at dt = 1 gives WAD/2 < F < WAD (0 < F < WAD rounds unscaled weight=1 to 0).
+        wrapper.update(1e18, 1, 2);
+
+        vm.warp(t0 + 1);
+        wrapper.update(1e18, 1, 2);
+
+        assertEq(wrapper.getPrice(), 1e18);
+    }
+
+    function test_discardStaleAccumulatorWhenDecayRoundsEitherToZero() public {
+        uint64 t0 = uint64(block.timestamp);
+        // Sub-WAD price (1 wei) decays its numerator to 0 after 1s even though decay factor > 0.
+        wrapper.update(1, 1, TAU);
+        vm.warp(t0 + 1);
+        wrapper.update(1e18, 1, TAU);
+
+        (uint256 weightedPrice, uint256 totalWeight,) = wrapper.getState();
+        assertEq(weightedPrice, 1e18);
+        assertEq(totalWeight, WAD);
+        assertEq(wrapper.getPrice(), 1e18);
+    }
+
+    function test_sequentialResubmissionsDoNotLeaveResidualWeight() public {
+        uint256 price = 1e18;
+        // Explicit constant prevents solc --via-ir from re-reading warped block.timestamp for t0.
+        uint64 t0 = 1_000;
+        vm.warp(t0);
+        // tau = 2 with dt = 1 yields WAD / 2 < F < WAD (~0.6065e18), where unscaled weight 2 -> 1 while 1 -> 0.
+        uint256 tau = 2;
+
+        wrapper.update(price, 1, tau);
+        wrapper.update(price, 1, tau);
+
+        vm.warp(t0 + 1);
+        wrapper.removeContribution(price, 1, t0, tau);
+        wrapper.update(price, 1, tau);
+        wrapper.removeContribution(price, 1, t0, tau);
+        wrapper.update(price, 1, tau);
+
+        (uint256 weightedPrice, uint256 totalWeight,) = wrapper.getState();
+        assertEq(weightedPrice, 2 * price);
+        assertEq(totalWeight, 2 * WAD);
+        assertEq(wrapper.getPrice(), price);
+    }
+
+    function test_sequentialResubmissionsWithDifferentPricesAreExact() public {
+        uint64 t0 = 1_000;
+        vm.warp(t0);
+        uint256 tau = 2;
+
+        wrapper.update(1e18, 1, tau);
+        wrapper.update(1e18, 1, tau);
+
+        vm.warp(t0 + 1);
+        wrapper.removeContribution(1e18, 1, t0, tau);
+        wrapper.update(2e18, 1, tau);
+        wrapper.removeContribution(1e18, 1, t0, tau);
+        wrapper.update(4e18, 1, tau);
+
+        (, uint256 totalWeight,) = wrapper.getState();
+        assertEq(totalWeight, 2 * WAD);
+        assertEq(wrapper.getPrice(), 3e18);
     }
 
     function testFuzz_hasPriceImpliesPositivePrice(

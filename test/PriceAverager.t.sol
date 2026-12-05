@@ -209,4 +209,145 @@ contract PriceAveragerTest is Test {
         wrapper.update(price, weight, TAU);
         wrapper.getPrice();
     }
+
+    // -- Regression tests for Issue #22 --
+
+    function test_smallContributionPreservesFullPrecision() public {
+        wrapper.update(1e15, 500, TAU);
+
+        (uint256 weightedPrice, uint256 totalWeight,) = wrapper.getState();
+        assertEq(totalWeight, 500);
+        assertEq(weightedPrice, 5e17);
+        assertTrue(wrapper.hasPrice());
+        assertEq(wrapper.getPrice(), 1e15);
+    }
+
+    function test_smallContributionDoesNotDiluteAverage() public {
+        wrapper.update(100e18, 1000, TAU);
+        wrapper.update(1e15, 500, TAU);
+
+        uint256 expected = (100e18 * 1000 + 1e15 * 500) / 1500;
+        assertEq(wrapper.getPrice(), expected);
+    }
+
+    function test_removeContributionPreservesSmallRemainingPrice() public {
+        uint64 t0 = uint64(block.timestamp);
+        wrapper.update(1e15, 500, TAU);
+        wrapper.update(100e18, 100e18, TAU);
+
+        vm.warp(t0 + 3600);
+        wrapper.removeContribution(100e18, 100e18, t0, TAU);
+
+        (uint256 weightedPrice, uint256 totalWeight,) = wrapper.getState();
+        assertGt(totalWeight, 0);
+        assertGt(weightedPrice, 0);
+        assertTrue(wrapper.hasPrice());
+        // Integer decay truncation on weight=500 is bounded by 1/485 (~0.2%), well within 1%.
+        assertApproxEqRel(wrapper.getPrice(), 1e15, 1e16);
+    }
+
+    function test_fullRemovalResetsLastUpdateTime() public {
+        uint64 t0 = uint64(block.timestamp);
+        wrapper.update(100e18, 1e18, TAU);
+
+        vm.warp(t0 + 100);
+        wrapper.removeContribution(100e18, 1e18, t0, TAU);
+
+        (uint256 weightedPrice, uint256 totalWeight, uint64 lastUpdateTime) = wrapper.getState();
+        assertEq(weightedPrice, 0);
+        assertEq(totalWeight, 0);
+        assertEq(lastUpdateTime, 0);
+        assertFalse(wrapper.hasPrice());
+        assertEq(wrapper.getPrice(), 0);
+    }
+
+    function test_removeContributionAfterFullDecayResetsState() public {
+        uint64 t0 = uint64(block.timestamp);
+        wrapper.update(100e18, 1e18, TAU);
+
+        vm.warp(t0 + 365 days);
+        wrapper.removeContribution(100e18, 1e18, t0, TAU);
+
+        (uint256 weightedPrice, uint256 totalWeight, uint64 lastUpdateTime) = wrapper.getState();
+        assertEq(weightedPrice, 0);
+        assertEq(totalWeight, 0);
+        assertEq(lastUpdateTime, 0);
+
+        wrapper.update(250e18, 2e18, TAU);
+        assertEq(wrapper.getPrice(), 250e18);
+    }
+
+    function test_zeroTauReverts() public {
+        vm.expectRevert(PriceAverager.ZeroTau.selector);
+        wrapper.update(100e18, 1e18, 0);
+
+        vm.expectRevert(PriceAverager.ZeroTau.selector);
+        wrapper.removeContribution(100e18, 1e18, uint64(block.timestamp), 0);
+    }
+
+    function test_zeroPriceIgnored() public {
+        wrapper.update(0, 1e18, TAU);
+        assertFalse(wrapper.hasPrice());
+        assertEq(wrapper.getPrice(), 0);
+    }
+
+    function test_sameBlockUpdatesAndRemovalExact() public {
+        uint64 t0 = uint64(block.timestamp);
+        wrapper.update(100e18, 2e18, TAU);
+        wrapper.update(200e18, 3e18, TAU);
+        assertEq(wrapper.getPrice(), 160e18);
+
+        wrapper.removeContribution(100e18, 2e18, t0, TAU);
+        assertEq(wrapper.getPrice(), 200e18);
+    }
+
+    function test_largeAccumulatorDecayUsesMulDivWithoutOverflow() public {
+        uint256 bigPrice = 1e40;
+        uint256 bigWeight = 1e24;
+        uint64 t0 = uint64(block.timestamp);
+        wrapper.update(bigPrice, bigWeight, TAU);
+
+        vm.warp(t0 + 60);
+        wrapper.update(bigPrice, bigWeight, TAU);
+        assertApproxEqRel(wrapper.getPrice(), bigPrice, 1e14);
+    }
+
+    function test_oneWeiRemainingPriceStaysPositiveAfterRemoval() public {
+        uint64 t0 = uint64(block.timestamp);
+        wrapper.update(1, 1e23, TAU);
+        wrapper.update(1e29, 1e14, TAU);
+
+        vm.warp(t0 + 100);
+        wrapper.removeContribution(1e29, 1e14, t0, TAU);
+
+        assertTrue(wrapper.hasPrice());
+        assertEq(wrapper.getPrice(), 1);
+    }
+
+    function testFuzz_hasPriceImpliesPositivePrice(
+        uint256 p1,
+        uint256 w1,
+        uint256 p2,
+        uint256 w2,
+        uint256 dt
+    ) public {
+        p1 = bound(p1, 1, 1e30);
+        w1 = bound(w1, 1, 1e24);
+        p2 = bound(p2, 1, 1e30);
+        w2 = bound(w2, 1, 1e24);
+        dt = bound(dt, 0, 30 days);
+
+        uint64 t0 = uint64(block.timestamp);
+        wrapper.update(p1, w1, TAU);
+        wrapper.update(p2, w2, TAU);
+
+        vm.warp(t0 + dt);
+        wrapper.removeContribution(p2, w2, t0, TAU);
+
+        if (wrapper.hasPrice()) {
+            assertGt(wrapper.getPrice(), 0);
+        } else {
+            assertEq(wrapper.getPrice(), 0);
+        }
+    }
 }

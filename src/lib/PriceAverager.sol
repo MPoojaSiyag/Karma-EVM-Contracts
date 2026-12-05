@@ -24,27 +24,31 @@ library PriceAverager {
         uint256 totalWeight;
         // Timestamp of the last update (0 = no submissions yet)
         uint64 lastUpdateTime;
-        // Timestamp of the latest aggregate reset; prior contributions are no longer in the accumulators
-        uint64 resetTime;
+        // Monotonic reset epoch; prior-epoch contributions are ignored by removeContribution.
+        uint64 epoch;
     }
 
     // Update the averager with a new (price, weight) contribution.
     // Removes the effect of elapsed time on the existing accumulators,
-    // then adds the new contribution on top.
-    function update(State storage self, uint256 price, uint256 weight, uint256 tau) internal {
+    // then adds the new contribution on top, returning the epoch of the recorded contribution.
+    function update(State storage self, uint256 price, uint256 weight, uint256 tau)
+        internal
+        returns (uint64 epoch)
+    {
         if (tau == 0) revert ZeroTau();
-        if (price == 0 || weight < 1) return;
+        if (price == 0 || weight < 1) return 0;
 
         uint256 contrib = price * weight;
         uint256 scaledWeight = weight * WAD;
         uint64 lastUpdate = self.lastUpdateTime;
+        epoch = self.epoch;
         uint256 curWeight = self.totalWeight;
 
         if (lastUpdate == 0 || curWeight == 0) {
             self.weightedPrice = contrib;
             self.totalWeight = scaledWeight;
             self.lastUpdateTime = uint64(block.timestamp);
-            return;
+            return epoch;
         }
 
         uint256 dt = block.timestamp - uint256(lastUpdate);
@@ -52,41 +56,44 @@ library PriceAverager {
             // Skip expWad and redundant lastUpdateTime SSTORE on same-block updates or right after removal.
             self.weightedPrice += contrib;
             self.totalWeight = curWeight + scaledWeight;
-            return;
+            return epoch;
         }
 
         uint256 decay = _decayFactor(dt, tau);
         uint256 decayedPrice = _mulDiv(self.weightedPrice, decay, WAD);
         uint256 decayedWeight = _mulDiv(curWeight, decay, WAD);
-        uint64 nowTs = uint64(block.timestamp);
         if (decayedWeight == 0 || decayedPrice == 0) {
-            // Reset empty or truncated history and block later removals of discarded contributions.
+            // Safe: 64-bit reset epoch counter will not wrap over contract lifetime.
+            unchecked {
+                epoch += 1;
+            }
             self.weightedPrice = contrib;
             self.totalWeight = scaledWeight;
-            self.resetTime = nowTs;
+            self.epoch = epoch;
         } else {
             uint256 newWeightedPrice = decayedPrice + contrib;
             self.weightedPrice = newWeightedPrice;
             self.totalWeight = _clampWeight(newWeightedPrice, decayedWeight + scaledWeight);
         }
-        self.lastUpdateTime = nowTs;
+        self.lastUpdateTime = uint64(block.timestamp);
     }
 
     // Remove a prior contribution (used when the same account resubmits).
-    // prevPrice and prevWeight are the stored values from the user's previous submission.
+    // prevPrice, prevWeight, prevTimestamp, and prevEpoch come from the caller's stored submission.
     // This is called before folding in the new submission so old entries do not accumulate.
     function removeContribution(
         State storage self,
         uint256 prevPrice,
         uint256 prevWeight,
         uint64 prevTimestamp,
+        uint64 prevEpoch,
         uint256 tau
     ) internal {
         if (tau == 0) revert ZeroTau();
         if (prevPrice == 0 || prevWeight == 0 || prevTimestamp == 0) return;
 
         uint64 lastUpdate = self.lastUpdateTime;
-        if (lastUpdate == 0 || prevTimestamp < self.resetTime) return;
+        if (lastUpdate == 0 || prevEpoch != self.epoch) return;
 
         uint256 curWeight = self.totalWeight;
         if (curWeight == 0) return;
@@ -157,7 +164,10 @@ library PriceAverager {
         self.weightedPrice = 0;
         self.totalWeight = 0;
         self.lastUpdateTime = 0;
-        self.resetTime = uint64(block.timestamp);
+        // Safe: 64-bit reset epoch counter will not wrap over contract lifetime.
+        unchecked {
+            self.epoch += 1;
+        }
     }
 
     function _clampWeight(uint256 weightedPrice, uint256 weight) private pure returns (uint256) {

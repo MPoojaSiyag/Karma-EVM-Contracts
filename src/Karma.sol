@@ -56,6 +56,8 @@ contract Karma is IOracle, IKarmaOracle, ReentrancyGuard {
     }
 
     mapping(address => Submission) public submissions;
+    // Tracks the averager reset epoch of each account's latest submission without changing public struct ABI.
+    mapping(address => uint64) private _submissionEpochs;
 
     error ZeroPrice();
     error InsufficientBalance(uint256 totalBalance, uint256 minRequired);
@@ -131,14 +133,18 @@ contract Karma is IOracle, IKarmaOracle, ReentrancyGuard {
         // If user submitted previously, remove their old decayed contribution
         // before adding the new one so repeated submissions do not accumulate.
         Submission storage prevSub = submissions[msg.sender];
+        uint64 prevEpoch = _submissionEpochs[msg.sender];
         if (prevSub.timestamp > 0) {
             _averager.removeContribution(
-                prevSub.price, prevSub.weight, uint64(prevSub.timestamp), tau
+                prevSub.price, prevSub.weight, uint64(prevSub.timestamp), prevEpoch, tau
             );
         }
 
         // Add new submission to the time-decayed averager.
-        _averager.update(price, weight, tau);
+        uint64 epoch = _averager.update(price, weight, tau);
+        if (prevEpoch != epoch) {
+            _submissionEpochs[msg.sender] = epoch;
+        }
 
         submissions[msg.sender] =
             Submission({ price: price, weight: weight, timestamp: block.timestamp });

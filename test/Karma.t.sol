@@ -328,4 +328,50 @@ contract KarmaTest is Test {
         // Charlie has ~1% of Alice's weight; price stays close to 100, not 463+
         assertLt(price, 110e18, "Repeated submissions must not accumulate weight");
     }
+
+    function test_same_second_removal_after_reset_preserves_valid_submissions() public {
+        Karma fastKarma = new Karma(address(pool), 2, MIN_BALANCE, "Fast Decay");
+
+        address dave = makeAddr("dave");
+        address eve = makeAddr("eve");
+        bullCoin.mint(dave, 100e18);
+        bearCoin.mint(dave, 10);
+        bullCoin.mint(eve, 100e18);
+        bearCoin.mint(eve, 10);
+
+        uint64 t0 = 1_000;
+
+        // Step 1 (t0): Alice (high weight ~250e18) submits WAD.
+        vm.warp(t0);
+        vm.prank(alice);
+        fastKarma.submitPrice(WAD);
+
+        // Step 2 (t0 + 1): Dave (tiny weight = 4) submits 1.
+        vm.warp(t0 + 1);
+        vm.prank(dave);
+        fastKarma.submitPrice(1);
+
+        // Step 3 (t0 + 2): Eve (tiny weight = 4) submits 1 before the reset in the same second.
+        vm.warp(t0 + 2);
+        vm.prank(eve);
+        fastKarma.submitPrice(1);
+
+        // Reduce Alice's bear balance to 10 so her post-reset replacement matches Eve's weight (= 4).
+        vm.prank(alice);
+        bearCoin.transfer(address(0xdead), 500e18 - 10);
+
+        // Step 4 (t0 + 2): Alice resubmits WAD; removing old heavy weight resets the aggregate.
+        vm.prank(alice);
+        fastKarma.submitPrice(WAD);
+
+        // Step 5 (t0 + 2): Eve resubmits 2*WAD; discarded same-second epoch=0 entry must not erase Alice.
+        vm.prank(eve);
+        fastKarma.submitPrice(2 * WAD);
+        assertEq(fastKarma.readValue(), (3 * WAD) / 2);
+
+        // Post-reset same-second submission from Alice remains removable in the same second.
+        vm.prank(alice);
+        fastKarma.submitPrice(3 * WAD);
+        assertEq(fastKarma.readValue(), (5 * WAD) / 2);
+    }
 }

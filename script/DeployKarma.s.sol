@@ -70,19 +70,12 @@ contract DeployKarma is Script {
     }
 
     function _validatePredictionPool(address poolAddress) private view {
-        require(
-            poolAddress.code.length > 0,
-            "PREDICTION_POOL has no contract on RPC_URL's chain"
-        );
+        require(poolAddress.code.length > 0, "PREDICTION_POOL has no contract on RPC_URL's chain");
 
         PredictionPool pool = PredictionPool(poolAddress);
+        require(pool.initialized(), "PREDICTION_POOL is not an initialized pool on RPC_URL's chain");
         require(
-            pool.initialized(),
-            "PREDICTION_POOL is not an initialized pool on RPC_URL's chain"
-        );
-        require(
-            address(pool.baseToken()).code.length > 0
-                && address(pool.bullCoin()).code.length > 0
+            address(pool.baseToken()).code.length > 0 && address(pool.bullCoin()).code.length > 0
                 && address(pool.bearCoin()).code.length > 0,
             "PREDICTION_POOL is not a valid initialized pool on RPC_URL's chain"
         );

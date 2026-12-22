@@ -39,13 +39,13 @@ contract PredictionPoolFactory {
     /// @notice Creates a new prediction pool.
     /// @dev baseToken must be a standard ERC-20 token with exact-transfer semantics. Fee-on-transfer and rebasing tokens are not supported.
     function createPool(
-        string calldata name,
+        string memory name,
         address baseToken,
         address oracle,
-        string calldata bullName,
-        string calldata bullSymbol,
-        string calldata bearName,
-        string calldata bearSymbol,
+        string memory bullName,
+        string memory bullSymbol,
+        string memory bearName,
+        string memory bearSymbol,
         uint256 mintFee,
         uint256 burnFee,
         uint256 creatorFee,
@@ -118,6 +118,8 @@ contract PredictionPoolFactory {
     function _checkOracle(address oracle) internal view {
         if (oracle == address(0) || oracle.code.length == 0) revert InvalidOracle();
         try IOracle(oracle).readValue() returns (uint256) { }
-        catch { revert InvalidOracle(); }
+        catch {
+            revert InvalidOracle();
+        }
     }
 }

@@ -29,7 +29,12 @@ contract ChainlinkOracle is IOracle {
         return price / 10 ** (feedDecimals - 18);
     }
 
-    function readValueInterval() external view override returns (uint256 minValue, uint256 maxValue) {
+    function readValueInterval()
+        external
+        view
+        override
+        returns (uint256 minValue, uint256 maxValue)
+    {
         uint256 price = readValue();
         return (price, price);
     }

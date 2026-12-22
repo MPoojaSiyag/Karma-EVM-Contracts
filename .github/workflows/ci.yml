@@ -63,4 +63,4 @@ jobs:
           if-no-files-found: warn
 
       - name: Run coverage
-        run: forge coverage --report summary
+        run: forge coverage --ir-minimum --report summary

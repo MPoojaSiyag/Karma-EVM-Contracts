@@ -21,6 +21,7 @@ contract MockFeeOnTransferToken is ERC20 {
     address public exemptRecipient;
     uint256 public transferCount;
     uint256 public taxOnlyTransferIndex;
+    bool public senderDebitOnly;
 
     constructor() ERC20("Mock FOT", "FOT") { }
 
@@ -44,6 +45,10 @@ contract MockFeeOnTransferToken is ERC20 {
         taxOnlyTransferIndex = index;
     }
 
+    function setSenderDebitOnly(bool enabled) external {
+        senderDebitOnly = enabled;
+    }
+
     function transfer(address to, uint256 amount) public override returns (bool) {
         transferCount++;
         bool shouldTax = feeOnTransfer;
@@ -53,6 +58,7 @@ contract MockFeeOnTransferToken is ERC20 {
         if (shouldTax) {
             uint256 fee = (amount * feeBps) / 10_000;
             _burn(msg.sender, fee);
+            if (senderDebitOnly) return super.transfer(to, amount);
             return super.transfer(to, amount - fee);
         }
         return super.transfer(to, amount);

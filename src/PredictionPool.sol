@@ -63,6 +63,7 @@ contract PredictionPool is Ownable2Step {
     error PoolAlreadyInitialized();
     error InitialDepositMismatch();
     error FeeOnTransferNotSupported();
+    error InitialDepositTooSmall();
 
     event OracleUpdated(address indexed previousOracle, address indexed newOracle);
     event PoolInitialized(
@@ -167,28 +168,35 @@ contract PredictionPool is Ownable2Step {
 
         uint256 bullDeposit = initialDeposit_ / 2;
         uint256 bearDeposit = initialDeposit_ - bullDeposit;
-        if (initialDeposit_ > 0) {
-            uint256 balBefore = baseToken.balanceOf(address(this));
-            baseToken.safeTransferFrom(msg.sender, address(this), initialDeposit_);
-            if (baseToken.balanceOf(address(this)) - balBefore != initialDeposit_) {
-                revert FeeOnTransferNotSupported();
-            }
-            uint256 bullBefore = baseToken.balanceOf(address(bullCoin));
-            baseToken.safeTransfer(address(bullCoin), bullDeposit);
-            if (baseToken.balanceOf(address(bullCoin)) - bullBefore != bullDeposit) {
-                revert FeeOnTransferNotSupported();
-            }
-            uint256 bearBefore = baseToken.balanceOf(address(bearCoin));
-            baseToken.safeTransfer(address(bearCoin), bearDeposit);
-            if (baseToken.balanceOf(address(bearCoin)) - bearBefore != bearDeposit) {
-                revert FeeOnTransferNotSupported();
-            }
-
-            uint8 decimals_ = IERC20Metadata(address(baseToken)).decimals();
-            uint256 scale = 10 ** (18 - decimals_);
-            bullCoin.mintInitialSupply(bullDeposit * scale);
-            bearCoin.mintInitialSupply(bearDeposit * scale);
+        // An empty coin is priced at par, so its first buyer would take its whole reserve.
+        if (bullDeposit == 0) revert InitialDepositTooSmall();
+        uint256 balBefore = baseToken.balanceOf(address(this));
+        baseToken.safeTransferFrom(msg.sender, address(this), initialDeposit_);
+        if (baseToken.balanceOf(address(this)) - balBefore != initialDeposit_) {
+            revert FeeOnTransferNotSupported();
         }
+        uint256 bullBefore = baseToken.balanceOf(address(bullCoin));
+        baseToken.safeTransfer(address(bullCoin), bullDeposit);
+        if (baseToken.balanceOf(address(bullCoin)) - bullBefore != bullDeposit) {
+            revert FeeOnTransferNotSupported();
+        }
+        if (baseToken.balanceOf(address(this)) != balBefore + bearDeposit) {
+            revert FeeOnTransferNotSupported();
+        }
+        uint256 bearBefore = baseToken.balanceOf(address(bearCoin));
+        baseToken.safeTransfer(address(bearCoin), bearDeposit);
+        if (baseToken.balanceOf(address(bearCoin)) - bearBefore != bearDeposit) {
+            revert FeeOnTransferNotSupported();
+        }
+        if (baseToken.balanceOf(address(this)) != balBefore) {
+            revert FeeOnTransferNotSupported();
+        }
+
+        uint8 decimals_ = IERC20Metadata(address(baseToken)).decimals();
+        uint256 scale = 10 ** (18 - decimals_);
+        // slither-disable-next-line divide-before-multiply
+        bullCoin.mintInitialSupply(bullDeposit * scale);
+        bearCoin.mintInitialSupply(bearDeposit * scale);
 
         emit PoolInitialized(
             vaultCreator, initialDeposit_, bullDeposit, bearDeposit, block.timestamp
@@ -219,6 +227,7 @@ contract PredictionPool is Ownable2Step {
         uint256 bullBefore = baseToken.balanceOf(address(bullCoin));
         uint256 bearBefore = baseToken.balanceOf(address(bearCoin));
         uint256 totalReserves = bullBefore + bearBefore;
+        // slither-disable-next-line incorrect-equality
         if (totalReserves == 0) {
             previousPrice = newPrice;
             return;
@@ -227,13 +236,18 @@ contract PredictionPool is Ownable2Step {
         uint256 adjustedBull = Math.mulDiv(bullBefore, newPrice, oldPrice);
         uint256 adjustedBear = Math.mulDiv(bearBefore, oldPrice, newPrice);
         uint256 denominator = adjustedBull + adjustedBear;
+        // slither-disable-next-line incorrect-equality
         if (denominator == 0) return;
+
+        previousPrice = newPrice;
 
         uint256 bullTarget = Math.mulDiv(totalReserves, adjustedBull, denominator);
         // A side left with 0 reserve gets 0 from every later rebalance, so keep 1 wei.
+        // slither-disable-next-line incorrect-equality
         if (bullTarget == 0 && bullBefore > 0) bullTarget = 1;
+        // slither-disable-next-line incorrect-equality
         else if (bullTarget == totalReserves && bearBefore > 0) bullTarget = totalReserves - 1;
-        uint256 transferAmount;
+        uint256 transferAmount = 0;
         bool toBull = bullTarget > bullBefore;
         if (toBull) {
             transferAmount = bullTarget - bullBefore;
@@ -246,7 +260,6 @@ contract PredictionPool is Ownable2Step {
         uint256 percentChange = Math.mulDiv(
             newPrice > oldPrice ? newPrice - oldPrice : oldPrice - newPrice, 10_000, oldPrice
         );
-        previousPrice = newPrice;
 
         // Since baseToken is restricted to exact-transfer tokens, post-transfer reserves
         // match the arithmetic delta exactly without redundant external balanceOf staticcalls.
@@ -305,6 +318,7 @@ contract PredictionPool is Ownable2Step {
 
     function _checkOracle(address oracle_) internal view {
         if (oracle_ == address(0) || oracle_.code.length == 0) revert InvalidOracle();
+        // slither-disable-next-line unused-return
         try IOracle(oracle_).readValue() returns (uint256) { }
         catch {
             revert InvalidOracle();

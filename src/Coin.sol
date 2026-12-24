@@ -94,6 +94,7 @@ contract Coin is ERC20, ReentrancyGuard {
         if (
             config.asset == address(0) || config.vaultCreator == address(0)
                 || config.predictionPool == address(0) || config.accumulatorVault == address(0)
+                || config.vaultCreator == address(this) || config.accumulatorVault == address(this)
         ) revert ZeroAddress();
         if (
             config.mintFee + config.creatorFee + config.devFee > DENOMINATOR
@@ -136,16 +137,16 @@ contract Coin is ERC20, ReentrancyGuard {
 
     function priceBuy() public view returns (uint256) {
         uint256 supply = totalSupply();
+        // slither-disable-next-line incorrect-equality
         if (supply == 0) return DENOMINATOR;
-        return Math.mulDiv(
-            asset.balanceOf(address(this)), DENOMINATOR * _assetScale(), supply, Math.Rounding.Ceil
-        );
+        return _price(asset.balanceOf(address(this)), supply, _assetScale(), Math.Rounding.Ceil);
     }
 
     function priceSell() public view returns (uint256) {
         uint256 supply = totalSupply();
+        // slither-disable-next-line incorrect-equality
         if (supply == 0) return DENOMINATOR;
-        return Math.mulDiv(asset.balanceOf(address(this)), DENOMINATOR * _assetScale(), supply);
+        return _price(asset.balanceOf(address(this)), supply, _assetScale(), Math.Rounding.Floor);
     }
 
     function calculateFees(uint256 amount, uint256 vaultFee, uint256 _devFee, uint256 _creatorFee)
@@ -167,14 +168,18 @@ contract Coin is ERC20, ReentrancyGuard {
         if (amountAsset == 0) revert ZeroAmount();
         IPoolRebalance(predictionPool).rebalance();
 
-        uint256 price = priceBuy();
+        uint256 reserveBefore = asset.balanceOf(address(this));
+        uint256 currentSupply = totalSupply();
+        uint256 scale = _assetScale();
+        uint256 price = _price(reserveBefore, currentSupply, scale, Math.Rounding.Ceil);
+
         (uint256 vaultAmount, uint256 devAmount, uint256 creatorAmount) =
             _fees(amountAsset, mintFee);
         uint256 totalFees = vaultAmount + devAmount + creatorAmount;
         if (totalFees >= amountAsset) revert InvalidFeeConfiguration();
         uint256 amountAfterFees = amountAsset - totalFees;
-        amountCoin =
-            Math.mulDiv(amountAfterFees, DENOMINATOR * _assetScale(), price, Math.Rounding.Ceil);
+        amountCoin = Math.mulDiv(amountAfterFees, DENOMINATOR * scale, price, Math.Rounding.Ceil);
+        // slither-disable-next-line incorrect-equality
         if (amountCoin == 0) revert ZeroAmount();
         if (otherCoin == address(0)) revert MissingOtherCoin();
 
@@ -185,14 +190,16 @@ contract Coin is ERC20, ReentrancyGuard {
         cumulativeVolume += amountAsset;
         cumulativeFees += totalFees;
         tradeCount++;
+        currentSupply += amountCoin;
+        reserveBefore += amountAsset - (vaultAmount + devAmount + creatorAmount);
         emit Mint(
             msg.sender,
             receiver,
             amountAsset,
             amountCoin,
             price,
-            totalSupply(),
-            asset.balanceOf(address(this)),
+            currentSupply,
+            reserveBefore,
             totalFees
         );
         emit FeeDistribution(
@@ -211,13 +218,19 @@ contract Coin is ERC20, ReentrancyGuard {
 
     function sell(uint256 amountCoin) external nonReentrant returns (uint256 amountAsset) {
         if (amountCoin == 0) revert ZeroAmount();
-        if (amountCoin >= totalSupply()) revert SupplyWouldBecomeZero();
+        uint256 currentSupply = totalSupply();
+        if (amountCoin >= currentSupply) revert SupplyWouldBecomeZero();
         IPoolRebalance(predictionPool).rebalance();
 
-        uint256 price = priceSell();
-        uint256 amountBeforeFeesWad = Math.mulDiv(amountCoin, price, DENOMINATOR);
-        uint256 scale = _assetScale();
-        uint256 amountBeforeFees = amountBeforeFeesWad / scale;
+        uint256 reserveBefore = asset.balanceOf(address(this));
+        uint256 price;
+        uint256 amountBeforeFees;
+        {
+            uint256 scale = _assetScale();
+            price = _price(reserveBefore, currentSupply, scale, Math.Rounding.Floor);
+            amountBeforeFees = Math.mulDiv(amountCoin, price, DENOMINATOR) / scale;
+        }
+        // slither-disable-next-line incorrect-equality
         if (amountBeforeFees == 0) revert ZeroAmount();
 
         (uint256 vaultAmount, uint256 devAmount, uint256 creatorAmount) =
@@ -226,7 +239,7 @@ contract Coin is ERC20, ReentrancyGuard {
         if (totalFees >= amountBeforeFees) revert InvalidFeeConfiguration();
         amountAsset = amountBeforeFees - totalFees;
         if (otherCoin == address(0)) revert MissingOtherCoin();
-        if (amountBeforeFees > asset.balanceOf(address(this))) revert InsufficientReserve();
+        if (amountBeforeFees > reserveBefore) revert InsufficientReserve();
 
         _burn(msg.sender, amountCoin);
         (devAmount, creatorAmount) = _sendFees(vaultAmount, devAmount, creatorAmount);
@@ -235,14 +248,10 @@ contract Coin is ERC20, ReentrancyGuard {
         cumulativeVolume += amountBeforeFees;
         cumulativeFees += totalFees;
         tradeCount++;
+        currentSupply -= amountCoin;
+        reserveBefore -= amountAsset + vaultAmount + devAmount + creatorAmount;
         emit Burn(
-            msg.sender,
-            amountAsset,
-            amountCoin,
-            price,
-            totalSupply(),
-            asset.balanceOf(address(this)),
-            totalFees
+            msg.sender, amountAsset, amountCoin, price, currentSupply, reserveBefore, totalFees
         );
         emit FeeDistribution(
             msg.sender,
@@ -285,8 +294,19 @@ contract Coin is ERC20, ReentrancyGuard {
     }
 
     function _tryPayFee(address receiver, uint256 amount) internal returns (uint256) {
+        // slither-disable-next-line incorrect-equality
         if (amount == 0 || !asset.trySafeTransfer(receiver, amount)) return 0;
         return amount;
+    }
+
+    function _price(uint256 reserve, uint256 supply, uint256 scale, Math.Rounding rounding)
+        internal
+        pure
+        returns (uint256)
+    {
+        // slither-disable-next-line incorrect-equality
+        if (supply == 0) return DENOMINATOR;
+        return Math.mulDiv(reserve, DENOMINATOR * scale, supply, rounding);
     }
 
     function _assetScale() internal view returns (uint256) {

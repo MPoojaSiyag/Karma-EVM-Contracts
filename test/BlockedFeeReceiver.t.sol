@@ -181,7 +181,9 @@ contract BlockedFeeReceiverTest is Test {
         vm.recordLogs();
         out = _sellHalf();
         reserve = token.balanceOf(address(bull));
-        (dev, creatorFee) = _paidFees();
+        uint256 reserveAfter;
+        (dev, creatorFee, reserveAfter) = _readTradeLogs(Coin.Burn.selector);
+        assertEq(reserveAfter, reserve, "Burn event reserveAfter matches balance");
     }
 
     function _buyAndReadFees()
@@ -192,18 +194,33 @@ contract BlockedFeeReceiverTest is Test {
         vm.prank(trader);
         minted = bull.buy(trader, 100e18);
         reserve = token.balanceOf(address(bull));
-        (dev, creatorFee) = _paidFees();
+        uint256 reserveAfter;
+        (dev, creatorFee, reserveAfter) = _readTradeLogs(Coin.Mint.selector);
+        assertEq(reserveAfter, reserve, "Mint event reserveAfter matches balance");
     }
 
-    function _paidFees() private view returns (uint256 dev, uint256 creatorFee) {
+    function _readTradeLogs(bytes32 tradeSelector)
+        private
+        view
+        returns (uint256 dev, uint256 creatorFee, uint256 reserveAfter)
+    {
         Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool foundTrade;
         for (uint256 i; i < logs.length; i++) {
-            if (logs[i].topics[0] != Coin.FeeDistribution.selector) continue;
-            // Data: blockNumber, totalFeeAmount, vaultFeeAmount, devFeeAmount,
-            // creatorFeeAmount, accumulatorVault, timestamp.
-            (,,, dev, creatorFee,,) = abi.decode(
-                logs[i].data, (uint256, uint256, uint256, uint256, uint256, address, uint256)
-            );
+            if (logs[i].emitter != address(bull)) continue;
+            if (logs[i].topics[0] == tradeSelector) {
+                foundTrade = true;
+                (,,,, reserveAfter,) = abi.decode(
+                    logs[i].data, (uint256, uint256, uint256, uint256, uint256, uint256)
+                );
+            } else if (logs[i].topics[0] == Coin.FeeDistribution.selector) {
+                // Data: blockNumber, totalFeeAmount, vaultFeeAmount, devFeeAmount,
+                // creatorFeeAmount, accumulatorVault, timestamp.
+                (,,, dev, creatorFee,,) = abi.decode(
+                    logs[i].data, (uint256, uint256, uint256, uint256, uint256, address, uint256)
+                );
+            }
         }
+        assertTrue(foundTrade, "trade event not emitted");
     }
 }

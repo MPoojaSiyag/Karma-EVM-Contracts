@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AEL
 pragma solidity ^0.8.23;
 
-import { Test } from "forge-std/Test.sol";
+import { Test, Vm } from "forge-std/Test.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { AccumulatorVault } from "../src/AccumulatorVault.sol";
 import { ChainlinkAdapterFactory } from "../src/ChainlinkAdapterFactory.sol";
-import { Coin } from "../src/Coin.sol";
+import { Coin, CoinConfig } from "../src/Coin.sol";
 import { Karma } from "../src/Karma.sol";
 import { KarmaAdapterFactory } from "../src/KarmaAdapterFactory.sol";
 import { PredictionPool } from "../src/PredictionPool.sol";
@@ -201,6 +201,155 @@ contract MockFeed is IAggregatorV3 {
             bull.transferReserveToOther(1);
         }
 
+        function test_buyEmitsAccurateReservesAndSupply() public {
+            initialOracle.setValue(1.1e18);
+
+            uint256 amountIn = 100e18;
+            baseToken.mint(trader, amountIn);
+
+            vm.startPrank(trader);
+            baseToken.approve(address(bull), amountIn);
+
+            vm.recordLogs();
+            uint256 coinOut = bull.buy(trader, amountIn);
+            vm.stopPrank();
+
+            uint256 bullReserveAfter = baseToken.balanceOf(address(bull));
+            uint256 bullSupplyAfter = bull.totalSupply();
+
+            Vm.Log[] memory entries = vm.getRecordedLogs();
+            bytes32 mintSig =
+                keccak256("Mint(address,address,uint256,uint256,uint256,uint256,uint256,uint256)");
+            bool foundMint = false;
+
+            for (uint256 i = 0; i < entries.length; i++) {
+                if (entries[i].emitter == address(bull) && entries[i].topics[0] == mintSig) {
+                    foundMint = true;
+                    address from = address(uint160(uint256(entries[i].topics[1])));
+                    address to = address(uint160(uint256(entries[i].topics[2])));
+                    (
+                        uint256 emittedAmountAsset,
+                        uint256 emittedAmountCoin,
+                        uint256 emittedPrice,
+                        uint256 emittedSupplyAfter,
+                        uint256 emittedReserveAfter,
+                        uint256 emittedFeePaid
+                    ) = abi.decode(
+                        entries[i].data, (uint256, uint256, uint256, uint256, uint256, uint256)
+                    );
+
+                    assertEq(from, trader);
+                    assertEq(to, trader);
+                    assertEq(emittedAmountAsset, amountIn);
+                    assertEq(emittedAmountCoin, coinOut);
+                    assertEq(coinOut, 90_134_516_862_551_710_913);
+                    // Post-rebalance bull reserve = 547_511_312_217_194_570_136; ceil(reserve * 100_000 / 500e18) = 109_503.
+                    assertEq(emittedPrice, 109_503);
+                    assertEq(emittedSupplyAfter, bullSupplyAfter);
+                    assertEq(emittedReserveAfter, bullReserveAfter);
+                    // Fees = 0.5% mint + 0.3% dev + 0.5% creator = 1.3% of 100e18.
+                    assertEq(emittedFeePaid, 1.3e18);
+                    break;
+                }
+            }
+            assertTrue(foundMint, "Mint event not emitted");
+        }
+
+        function test_sellEmitsAccurateReservesAndSupply() public {
+            uint256 amountIn = 100e18;
+            baseToken.mint(trader, amountIn);
+
+            vm.startPrank(trader);
+            baseToken.approve(address(bull), amountIn);
+            uint256 coinOut = bull.buy(trader, amountIn);
+
+            initialOracle.setValue(0.9e18);
+
+            uint256 burnAmount = coinOut / 2;
+            vm.recordLogs();
+            uint256 assetOut = bull.sell(burnAmount);
+            vm.stopPrank();
+
+            uint256 bullReserveAfterSell = baseToken.balanceOf(address(bull));
+            uint256 bullSupplyAfterSell = bull.totalSupply();
+
+            Vm.Log[] memory entries = vm.getRecordedLogs();
+            bytes32 burnSig =
+                keccak256("Burn(address,uint256,uint256,uint256,uint256,uint256,uint256)");
+            bool foundBurn = false;
+
+            for (uint256 i = 0; i < entries.length; i++) {
+                if (entries[i].emitter == address(bull) && entries[i].topics[0] == burnSig) {
+                    foundBurn = true;
+                    address from = address(uint160(uint256(entries[i].topics[1])));
+                    (
+                        uint256 emittedAmountAsset,
+                        uint256 emittedAmountCoin,
+                        uint256 emittedPrice,
+                        uint256 emittedSupplyAfter,
+                        uint256 emittedReserveAfter,
+                        uint256 emittedFeePaid
+                    ) = abi.decode(
+                        entries[i].data, (uint256, uint256, uint256, uint256, uint256, uint256)
+                    );
+
+                    assertEq(from, trader);
+                    assertEq(emittedAmountAsset, assetOut);
+                    assertEq(assetOut, 44_008_084_575_000_000_000);
+                    assertEq(emittedAmountCoin, burnAmount);
+                    // Post-rebalance bull reserve = 540_925_836_092_656_429_011, supply = 598.7e18; floor(...) = 90_350.
+                    assertEq(emittedPrice, 90_350);
+                    assertEq(emittedSupplyAfter, bullSupplyAfterSell);
+                    assertEq(emittedReserveAfter, bullReserveAfterSell);
+                    // Fees = 0.5% burn + 0.3% dev + 0.5% creator = 1.3% of (49.35e18 * 90_350 / 100_000).
+                    assertEq(emittedFeePaid, 579_640_425_000_000_000);
+                    break;
+                }
+            }
+            assertTrue(foundBurn, "Burn event not emitted");
+        }
+
+        error OracleReadFailed();
+
+        function test_sellChecksSupplyBeforeRebalance() public {
+            uint256 supply = bull.totalSupply();
+            vm.mockCallRevert(
+                address(initialOracle),
+                abi.encodeCall(IOracle.readValue, ()),
+                abi.encodeWithSelector(OracleReadFailed.selector)
+            );
+
+            vm.expectRevert(Coin.SupplyWouldBecomeZero.selector);
+            bull.sell(supply);
+
+            vm.expectRevert(OracleReadFailed.selector);
+            bull.sell(1);
+        }
+
+        function test_constructorRejectsSelfAsFeeReceiver() public {
+            _assertSelfFeeReceiverReverts(true);
+            _assertSelfFeeReceiverReverts(false);
+        }
+
+        function _assertSelfFeeReceiverReverts(bool selfVaultCreator) private {
+            uint64 nonce = vm.getNonce(address(this));
+            address predicted = vm.computeCreateAddress(address(this), nonce);
+            CoinConfig memory config = CoinConfig({
+                name: "Bull",
+                symbol: "BULL",
+                asset: address(baseToken),
+                vaultCreator: selfVaultCreator ? predicted : address(this),
+                predictionPool: address(pool),
+                accumulatorVault: selfVaultCreator ? address(vault) : predicted,
+                mintFee: MINT_FEE,
+                burnFee: BURN_FEE,
+                creatorFee: CREATOR_FEE,
+                devFee: DEV_FEE
+            });
+            vm.expectRevert(Coin.ZeroAddress.selector);
+            new Coin(config);
+        }
+
         event Rebalanced(
             address indexed caller,
             uint256 indexed blockNumber,
@@ -386,5 +535,69 @@ contract MockFeed is IAggregatorV3 {
 
             vm.expectRevert(PredictionPool.FeeOnTransferNotSupported.selector);
             _createPoolWithToken(address(fotToken));
+        }
+
+        function _setupSenderDebitToken(uint256 taxIndex)
+            private
+            returns (MockFeeOnTransferToken fotToken)
+        {
+            fotToken = new MockFeeOnTransferToken();
+            fotToken.mint(address(this), INITIAL_DEPOSIT);
+            fotToken.approve(address(poolFactory), type(uint256).max);
+            fotToken.setFeeOnTransferFrom(false);
+            fotToken.setSenderDebitOnly(true);
+            fotToken.setTaxOnlyTransferIndex(taxIndex);
+        }
+
+        function test_createPool_revertsOnSenderDebitToken_bullDepositCheck() public {
+            MockFeeOnTransferToken fotToken = _setupSenderDebitToken(1);
+
+            vm.expectRevert(PredictionPool.FeeOnTransferNotSupported.selector);
+            _createPoolWithToken(address(fotToken));
+        }
+
+        function test_createPool_revertsOnSenderDebitToken_bearDepositCheck() public {
+            MockFeeOnTransferToken fotToken = _setupSenderDebitToken(2);
+
+            uint64 nonce = vm.getNonce(address(poolFactory));
+            address predictedPool = vm.computeCreateAddress(address(poolFactory), nonce);
+            fotToken.mint(predictedPool, 10e18);
+
+            vm.expectRevert(PredictionPool.FeeOnTransferNotSupported.selector);
+            _createPoolWithToken(address(fotToken));
+        }
+
+        error ReserveTransferFailed();
+
+        function test_rebalanceRevertsAndRollsBackPreviousPrice_toBull() public {
+            uint256 oldPrice = pool.previousPrice();
+            initialOracle.setValue(1.1e18);
+
+            vm.mockCallRevert(
+                address(bear),
+                abi.encodeWithSelector(Coin.transferReserveToOther.selector),
+                abi.encodeWithSelector(ReserveTransferFailed.selector)
+            );
+
+            vm.expectRevert(ReserveTransferFailed.selector);
+            pool.rebalance();
+
+            assertEq(pool.previousPrice(), oldPrice);
+        }
+
+        function test_rebalanceRevertsAndRollsBackPreviousPrice_toBear() public {
+            uint256 oldPrice = pool.previousPrice();
+            initialOracle.setValue(0.9e18);
+
+            vm.mockCallRevert(
+                address(bull),
+                abi.encodeWithSelector(Coin.transferReserveToOther.selector),
+                abi.encodeWithSelector(ReserveTransferFailed.selector)
+            );
+
+            vm.expectRevert(ReserveTransferFailed.selector);
+            pool.rebalance();
+
+            assertEq(pool.previousPrice(), oldPrice);
         }
     }

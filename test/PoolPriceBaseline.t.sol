@@ -178,6 +178,32 @@ contract PoolPriceBaselineTest is Test {
         _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
     }
 
+    function test_updateOracleReplacesOracleReturningEmptyData() public {
+        RevertingOracle brokenOracle = new RevertingOracle(2_000e18);
+        PredictionPool pool = _createPool(address(brokenOracle));
+        brokenOracle.setReturnEmpty(true);
+
+        address replacement = address(new MockOracle(3_000e18));
+        pool.updateOracle(replacement);
+
+        assertEq(address(pool.oracle()), replacement);
+        assertEq(pool.previousPrice(), 3_000e18);
+        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
+    }
+
+    function test_updateOracleReplacesOracleWithOverflowingPrice() public {
+        MockOracle extremeOracle = new MockOracle(1e18);
+        PredictionPool pool = _createPool(address(extremeOracle));
+        extremeOracle.setValue(24e73);
+
+        address replacement = address(new MockOracle(2_000e18));
+        pool.updateOracle(replacement);
+
+        assertEq(address(pool.oracle()), replacement);
+        assertEq(pool.previousPrice(), 2_000e18);
+        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
+    }
+
     function test_rebalanceBeforeSwitchKeepsPendingMove() public {
         MockOracle oldOracle = new MockOracle(2_000e18);
         PredictionPool pool = _createPool(address(oldOracle));
@@ -257,6 +283,7 @@ contract PoolPriceBaselineTest is Test {
 contract RevertingOracle is IOracle {
     uint256 public value;
     bool public shouldRevert;
+    bool public returnEmpty;
 
     constructor(uint256 initialValue) {
         value = initialValue;
@@ -266,8 +293,17 @@ contract RevertingOracle is IOracle {
         shouldRevert = revert_;
     }
 
+    function setReturnEmpty(bool empty_) external {
+        returnEmpty = empty_;
+    }
+
     function readValue() external view returns (uint256) {
         if (shouldRevert) revert("oracle broken");
+        if (returnEmpty) {
+            assembly ("memory-safe") {
+                return(0, 0)
+            }
+        }
         return value;
     }
 

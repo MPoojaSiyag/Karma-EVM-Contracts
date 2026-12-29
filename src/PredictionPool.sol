@@ -209,12 +209,14 @@ contract PredictionPool is Ownable2Step {
         uint256 oldPrice = previousPrice;
         uint256 currentPrice = IOracle(newOracle).readValue();
 
-        // Read the outgoing oracle before switching state; skip if it reverts so a broken oracle
-        // can still be replaced. All state writes happen before external reserve transfers (CEI).
+        // Read the outgoing oracle via staticcall and check return length before decoding so a
+        // reverting or malformed oracle cannot block replacement. State writes precede transfers (CEI).
         uint256 pendingPrice = 0;
-        try IOracle(previousOracle).readValue() returns (uint256 p) {
-            pendingPrice = p;
-        } catch { }
+        (bool ok, bytes memory data) =
+            previousOracle.staticcall(abi.encodeCall(IOracle.readValue, ()));
+        if (ok && data.length >= 32) {
+            pendingPrice = abi.decode(data, (uint256));
+        }
 
         oracle = IOracle(newOracle);
         // A different oracle must not inherit the old oracle's price as its baseline.
@@ -251,8 +253,11 @@ contract PredictionPool is Ownable2Step {
             return;
         }
 
+        if (!updateBaseline && !_canSettle(bullBefore, bearBefore, oldPrice, newPrice)) return;
+
         uint256 adjustedBull = Math.mulDiv(bullBefore, newPrice, oldPrice);
         uint256 adjustedBear = Math.mulDiv(bearBefore, oldPrice, newPrice);
+        if (!updateBaseline && adjustedBull > type(uint256).max - adjustedBear) return;
         uint256 denominator = adjustedBull + adjustedBear;
         // slither-disable-next-line incorrect-equality
         if (denominator == 0) return;
@@ -332,6 +337,26 @@ contract PredictionPool is Ownable2Step {
         totalReserves = bullReserves + bearReserves;
         currentPrice = oracle.readValue();
         lastPrice = previousPrice;
+    }
+
+    function _canSettle(uint256 bullBefore, uint256 bearBefore, uint256 oldPrice, uint256 newPrice)
+        internal
+        pure
+        returns (bool)
+    {
+        if (newPrice > oldPrice && bullBefore > Math.mulDiv(type(uint256).max, oldPrice, newPrice))
+        {
+            return false;
+        }
+        if (oldPrice > newPrice && bearBefore > Math.mulDiv(type(uint256).max, newPrice, oldPrice))
+        {
+            return false;
+        }
+        uint256 diff = newPrice > oldPrice ? newPrice - oldPrice : oldPrice - newPrice;
+        if (oldPrice < 10_000 && diff > Math.mulDiv(type(uint256).max, oldPrice, 10_000)) {
+            return false;
+        }
+        return true;
     }
 
     function _checkOracle(address oracle_) internal view {

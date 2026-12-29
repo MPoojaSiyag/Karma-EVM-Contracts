@@ -205,25 +205,30 @@ contract PredictionPool is Ownable2Step {
 
     function updateOracle(address newOracle) external onlyOwner {
         _checkOracle(newOracle);
-        // Settle any pending move from the outgoing oracle before changing the baseline.
-        // If the old oracle reverts, skip settling so a broken oracle can still be replaced.
-        try oracle.readValue() returns (uint256 pendingPrice) {
-            _rebalance(pendingPrice);
+        address previousOracle = address(oracle);
+        uint256 oldPrice = previousPrice;
+        uint256 currentPrice = IOracle(newOracle).readValue();
+
+        // Read the outgoing oracle before switching state; skip if it reverts so a broken oracle
+        // can still be replaced. All state writes happen before external reserve transfers (CEI).
+        uint256 pendingPrice = 0;
+        try IOracle(previousOracle).readValue() returns (uint256 p) {
+            pendingPrice = p;
         } catch { }
 
-        address previousOracle = address(oracle);
         oracle = IOracle(newOracle);
-        uint256 currentPrice = IOracle(newOracle).readValue();
         // A different oracle must not inherit the old oracle's price as its baseline.
         if (currentPrice > 0 || newOracle != previousOracle) previousPrice = currentPrice;
+
+        if (pendingPrice != 0 && oldPrice != 0 && pendingPrice != oldPrice) {
+            _rebalanceReserves(oldPrice, pendingPrice, false);
+        }
+
         emit OracleUpdated(previousOracle, newOracle);
     }
 
     function rebalance() external {
-        _rebalance(oracle.readValue());
-    }
-
-    function _rebalance(uint256 newPrice) internal {
+        uint256 newPrice = oracle.readValue();
         if (newPrice == 0) return;
 
         uint256 oldPrice = previousPrice;
@@ -233,12 +238,16 @@ contract PredictionPool is Ownable2Step {
         }
         if (newPrice == oldPrice) return;
 
+        _rebalanceReserves(oldPrice, newPrice, true);
+    }
+
+    function _rebalanceReserves(uint256 oldPrice, uint256 newPrice, bool updateBaseline) internal {
         uint256 bullBefore = baseToken.balanceOf(address(bullCoin));
         uint256 bearBefore = baseToken.balanceOf(address(bearCoin));
         uint256 totalReserves = bullBefore + bearBefore;
         // slither-disable-next-line incorrect-equality
         if (totalReserves == 0) {
-            previousPrice = newPrice;
+            if (updateBaseline) previousPrice = newPrice;
             return;
         }
 
@@ -248,7 +257,7 @@ contract PredictionPool is Ownable2Step {
         // slither-disable-next-line incorrect-equality
         if (denominator == 0) return;
 
-        previousPrice = newPrice;
+        if (updateBaseline) previousPrice = newPrice;
 
         uint256 bullTarget = Math.mulDiv(totalReserves, adjustedBull, denominator);
         // A side left with 0 reserve gets 0 from every later rebalance, so keep 1 wei.

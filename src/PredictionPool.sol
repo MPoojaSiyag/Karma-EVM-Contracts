@@ -205,6 +205,12 @@ contract PredictionPool is Ownable2Step {
 
     function updateOracle(address newOracle) external onlyOwner {
         _checkOracle(newOracle);
+        // Settle any pending move from the outgoing oracle before changing the baseline.
+        // If the old oracle reverts, skip settling so a broken oracle can still be replaced.
+        try oracle.readValue() returns (uint256 pendingPrice) {
+            _rebalance(pendingPrice);
+        } catch { }
+
         address previousOracle = address(oracle);
         oracle = IOracle(newOracle);
         uint256 currentPrice = IOracle(newOracle).readValue();
@@ -214,7 +220,10 @@ contract PredictionPool is Ownable2Step {
     }
 
     function rebalance() external {
-        uint256 newPrice = oracle.readValue();
+        _rebalance(oracle.readValue());
+    }
+
+    function _rebalance(uint256 newPrice) internal {
         if (newPrice == 0) return;
 
         uint256 oldPrice = previousPrice;

@@ -8,6 +8,7 @@ import { Karma } from "../src/Karma.sol";
 import { KarmaAdapterFactory } from "../src/KarmaAdapterFactory.sol";
 import { PredictionPool } from "../src/PredictionPool.sol";
 import { PredictionPoolFactory } from "../src/PredictionPoolFactory.sol";
+import { IOracle } from "../src/interfaces/IOracle.sol";
 import { MockBaseToken } from "./mocks/Mocks.sol";
 import { MockOracle } from "./PoolSystem.t.sol";
 
@@ -136,7 +137,7 @@ contract PoolPriceBaselineTest is Test {
         assertEq(pool.previousPrice(), 2_000e18);
     }
 
-    function test_switchToZeroOracleDropsPendingMove() public {
+    function test_switchToZeroOracleSettlesPendingMove() public {
         MockOracle oldOracle = new MockOracle(2_000e18);
         PredictionPool pool = _createPool(address(oldOracle));
         oldOracle.setValue(4_000e18);
@@ -144,15 +145,15 @@ contract PoolPriceBaselineTest is Test {
         MockOracle newOracle = new MockOracle(0);
         pool.updateOracle(address(newOracle));
 
-        // A price unlike the old oracle's, so a copied old price would move reserves.
+        // A price unlike the old oracle's; the new oracle adopts it without moving reserves again.
         newOracle.setValue(3_000e18);
         pool.rebalance();
 
-        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
+        _assertReserves(pool, 800e18, 200e18);
         assertEq(pool.previousPrice(), 3_000e18);
     }
 
-    function test_switchToPricedOracleDropsPendingMove() public {
+    function test_switchToPricedOracleSettlesPendingMove() public {
         MockOracle oldOracle = new MockOracle(2_000e18);
         PredictionPool pool = _createPool(address(oldOracle));
         oldOracle.setValue(4_000e18);
@@ -160,8 +161,21 @@ contract PoolPriceBaselineTest is Test {
         pool.updateOracle(address(new MockOracle(4_000e18)));
         pool.rebalance();
 
-        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
+        _assertReserves(pool, 800e18, 200e18);
         assertEq(pool.previousPrice(), 4_000e18);
+    }
+
+    function test_updateOracleReplacesRevertingOldOracle() public {
+        RevertingOracle brokenOracle = new RevertingOracle(2_000e18);
+        PredictionPool pool = _createPool(address(brokenOracle));
+        brokenOracle.setShouldRevert(true);
+
+        address replacement = address(new MockOracle(3_000e18));
+        pool.updateOracle(replacement);
+
+        assertEq(address(pool.oracle()), replacement);
+        assertEq(pool.previousPrice(), 3_000e18);
+        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
     }
 
     function test_rebalanceBeforeSwitchKeepsPendingMove() public {
@@ -237,5 +251,36 @@ contract PoolPriceBaselineTest is Test {
     {
         assertEq(baseToken.balanceOf(address(pool.bullCoin())), bullReserve);
         assertEq(baseToken.balanceOf(address(pool.bearCoin())), bearReserve);
+    }
+}
+
+contract RevertingOracle is IOracle {
+    uint256 public value;
+    bool public shouldRevert;
+
+    constructor(uint256 initialValue) {
+        value = initialValue;
+    }
+
+    function setShouldRevert(bool revert_) external {
+        shouldRevert = revert_;
+    }
+
+    function readValue() external view returns (uint256) {
+        if (shouldRevert) revert("oracle broken");
+        return value;
+    }
+
+    function readValueInterval() external view returns (uint256, uint256) {
+        if (shouldRevert) revert("oracle broken");
+        return (value, value);
+    }
+
+    function lastUpdated() external view returns (uint256) {
+        return block.timestamp;
+    }
+
+    function description() external pure returns (string memory) {
+        return "Reverting mock oracle";
     }
 }

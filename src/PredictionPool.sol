@@ -209,14 +209,9 @@ contract PredictionPool is Ownable2Step {
         uint256 oldPrice = previousPrice;
         uint256 currentPrice = IOracle(newOracle).readValue();
 
-        // Read the outgoing oracle via staticcall and check return length before decoding so a
-        // reverting or malformed oracle cannot block replacement. State writes precede transfers (CEI).
-        uint256 pendingPrice = 0;
-        (bool ok, bytes memory data) =
-            previousOracle.staticcall(abi.encodeCall(IOracle.readValue, ()));
-        if (ok && data.length >= 32) {
-            pendingPrice = abi.decode(data, (uint256));
-        }
+        // Read the outgoing oracle with a bounded 32-byte buffer so reverting, malformed, or
+        // oversized payloads cannot OOG or block replacement. State writes precede transfers (CEI).
+        uint256 pendingPrice = _readOutgoingOracle(previousOracle);
 
         oracle = IOracle(newOracle);
         // A different oracle must not inherit the old oracle's price as its baseline.
@@ -357,6 +352,15 @@ contract PredictionPool is Ownable2Step {
             return false;
         }
         return true;
+    }
+
+    function _readOutgoingOracle(address oracleAddress) internal view returns (uint256 price) {
+        bytes4 selector = IOracle.readValue.selector;
+        assembly ("memory-safe") {
+            mstore(0x00, selector)
+            let ok := staticcall(gas(), oracleAddress, 0x00, 0x04, 0x00, 0x20)
+            if and(ok, eq(returndatasize(), 0x20)) { price := mload(0x00) }
+        }
     }
 
     function _checkOracle(address oracle_) internal view {

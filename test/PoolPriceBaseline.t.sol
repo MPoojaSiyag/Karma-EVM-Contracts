@@ -20,6 +20,8 @@ contract PoolPriceBaselineTest is Test {
     uint256 private constant CREATOR_FEE = 500;
     uint256 private constant DEV_FEE = 300;
 
+    error ReserveTransferFailed();
+
     address private trader = makeAddr("trader");
 
     MockBaseToken private baseToken;
@@ -168,7 +170,7 @@ contract PoolPriceBaselineTest is Test {
     function test_updateOracleReplacesRevertingOldOracle() public {
         RevertingOracle brokenOracle = new RevertingOracle(2_000e18);
         PredictionPool pool = _createPool(address(brokenOracle));
-        brokenOracle.setShouldRevert(true);
+        brokenOracle.setMode(RevertingOracle.Mode.Revert);
 
         address replacement = address(new MockOracle(3_000e18));
         pool.updateOracle(replacement);
@@ -181,7 +183,46 @@ contract PoolPriceBaselineTest is Test {
     function test_updateOracleReplacesOracleReturningEmptyData() public {
         RevertingOracle brokenOracle = new RevertingOracle(2_000e18);
         PredictionPool pool = _createPool(address(brokenOracle));
-        brokenOracle.setReturnEmpty(true);
+        brokenOracle.setMode(RevertingOracle.Mode.Empty);
+
+        address replacement = address(new MockOracle(3_000e18));
+        pool.updateOracle(replacement);
+
+        assertEq(address(pool.oracle()), replacement);
+        assertEq(pool.previousPrice(), 3_000e18);
+        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
+    }
+
+    function test_updateOracleReplacesOracleReturningTruncatedData() public {
+        RevertingOracle brokenOracle = new RevertingOracle(2_000e18);
+        PredictionPool pool = _createPool(address(brokenOracle));
+        brokenOracle.setMode(RevertingOracle.Mode.Truncated);
+
+        address replacement = address(new MockOracle(3_000e18));
+        pool.updateOracle(replacement);
+
+        assertEq(address(pool.oracle()), replacement);
+        assertEq(pool.previousPrice(), 3_000e18);
+        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
+    }
+
+    function test_updateOracleReplacesOracleReturningOversizedData() public {
+        RevertingOracle brokenOracle = new RevertingOracle(2_000e18);
+        PredictionPool pool = _createPool(address(brokenOracle));
+        brokenOracle.setMode(RevertingOracle.Mode.OversizedReturn);
+
+        address replacement = address(new MockOracle(3_000e18));
+        pool.updateOracle(replacement);
+
+        assertEq(address(pool.oracle()), replacement);
+        assertEq(pool.previousPrice(), 3_000e18);
+        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
+    }
+
+    function test_updateOracleReplacesOracleWithOversizedRevert() public {
+        RevertingOracle brokenOracle = new RevertingOracle(2_000e18);
+        PredictionPool pool = _createPool(address(brokenOracle));
+        brokenOracle.setMode(RevertingOracle.Mode.OversizedRevert);
 
         address replacement = address(new MockOracle(3_000e18));
         pool.updateOracle(replacement);
@@ -200,6 +241,38 @@ contract PoolPriceBaselineTest is Test {
         pool.updateOracle(replacement);
 
         assertEq(address(pool.oracle()), replacement);
+        assertEq(pool.previousPrice(), 2_000e18);
+        _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
+    }
+
+    function test_updateOracleSettlesFallingPriceMove() public {
+        MockOracle oldOracle = new MockOracle(4_000e18);
+        PredictionPool pool = _createPool(address(oldOracle));
+        oldOracle.setValue(2_000e18);
+
+        address replacement = address(new MockOracle(2_000e18));
+        pool.updateOracle(replacement);
+
+        _assertReserves(pool, 200e18, 800e18);
+        assertEq(pool.previousPrice(), 2_000e18);
+    }
+
+    function test_updateOracleRevertsWhenReserveTransferReverts() public {
+        MockOracle oldOracle = new MockOracle(2_000e18);
+        PredictionPool pool = _createPool(address(oldOracle));
+        oldOracle.setValue(4_000e18);
+
+        vm.mockCallRevert(
+            address(pool.bearCoin()),
+            abi.encodeWithSelector(Coin.transferReserveToOther.selector),
+            abi.encodeWithSelector(ReserveTransferFailed.selector)
+        );
+
+        address replacement = address(new MockOracle(3_000e18));
+        vm.expectRevert(ReserveTransferFailed.selector);
+        pool.updateOracle(replacement);
+
+        assertEq(address(pool.oracle()), address(oldOracle));
         assertEq(pool.previousPrice(), 2_000e18);
         _assertReserves(pool, INITIAL_DEPOSIT / 2, INITIAL_DEPOSIT / 2);
     }
@@ -281,34 +354,54 @@ contract PoolPriceBaselineTest is Test {
 }
 
 contract RevertingOracle is IOracle {
+    enum Mode {
+        Normal,
+        Revert,
+        Empty,
+        Truncated,
+        OversizedReturn,
+        OversizedRevert
+    }
+
     uint256 public value;
-    bool public shouldRevert;
-    bool public returnEmpty;
+    Mode public mode;
 
     constructor(uint256 initialValue) {
         value = initialValue;
     }
 
-    function setShouldRevert(bool revert_) external {
-        shouldRevert = revert_;
-    }
-
-    function setReturnEmpty(bool empty_) external {
-        returnEmpty = empty_;
+    function setMode(Mode mode_) external {
+        mode = mode_;
     }
 
     function readValue() external view returns (uint256) {
-        if (shouldRevert) revert("oracle broken");
-        if (returnEmpty) {
+        if (mode == Mode.Revert) revert("oracle broken");
+        if (mode == Mode.Empty) {
             assembly ("memory-safe") {
                 return(0, 0)
+            }
+        }
+        if (mode == Mode.Truncated) {
+            assembly ("memory-safe") {
+                mstore(0x00, 1)
+                return(0x00, 0x10)
+            }
+        }
+        if (mode == Mode.OversizedReturn) {
+            assembly ("memory-safe") {
+                return(0x00, 0x7a120)
+            }
+        }
+        if (mode == Mode.OversizedRevert) {
+            assembly ("memory-safe") {
+                revert(0x00, 0x7a120)
             }
         }
         return value;
     }
 
     function readValueInterval() external view returns (uint256, uint256) {
-        if (shouldRevert) revert("oracle broken");
+        if (mode == Mode.Revert) revert("oracle broken");
         return (value, value);
     }
 
